@@ -297,3 +297,97 @@ def test_a_rewording_may_say_a_value_its_correction_changed_again_but_cuts_none_
 
 
 # ------------------------------------------------------------------------------------------------ B19: no path of this machine in a reason
+
+
+# ------------------------------------------------------------------------------------------------ signed numbers and scales
+
+
+def test_a_positive_or_unsigned_number_does_not_verify_against_a_negative_output():
+    import kernel.evidence as E
+
+    code = 'import json\nvals = [json.loads(l) for l in open("x.jsonl")]\nprint(f"{sum(vals):.1f}%")'
+    for out in ("-12.4%\n", "−12.4%\n"):
+        c = call(code, out)
+        chk = computed(out.strip())
+        assert check_mark(mark("+12.4%"), chk, [c], "/data")["status"] == "failed"
+        assert check_mark(mark("12.4%"), chk, [c], "/data")["status"] == "failed"
+        assert check_mark(mark("-12.4%"), chk, [c], "/data")["status"] == "verified"
+
+    # negative percent matches negative share, positive does not
+    frac_call = call(code, "-0.124\n")
+    frac_chk = computed("-0.124")
+    assert check_mark(mark("-12.4%"), frac_chk, [frac_call], "/data")["status"] == "verified"
+    assert check_mark(mark("+12.4%"), frac_chk, [frac_call], "/data")["status"] == "failed"
+    assert check_mark(mark("12.4%"), frac_chk, [frac_call], "/data")["status"] == "failed"
+
+    # currency sign mismatch
+    cur_call = call(code, "-$5\n")
+    cur_chk = computed("-$5")
+    assert check_mark(mark("$5"), cur_chk, [cur_call], "/data")["status"] == "failed"
+    assert check_mark(mark("-$5"), cur_chk, [cur_call], "/data")["status"] == "verified"
+
+    # range, date, and name hyphens stay unsigned while JSON negative strings stay signed
+    assert E.numbers("10%-20%") == ["10", "20"]
+    assert E.percents("10%-20%") == {"10", "20"}
+    assert E.numbers("3-5 days") == ["3", "5"]
+    assert E.numbers("2026-10-12") == ["2026", "10", "12"]
+    assert E.numbers("agent-11") == []
+    assert E.numbers("(3)-5") == ["3", "5"]
+    assert E.numbers('"foo"-5') == ["5"]
+    assert E.numbers('{"delta": "-12.4%"}') == ["-12.4"]
+    assert E.bounded_in("20%", "10%-20%") is True
+    assert E.bounded_in("12", "2026-10-12") is True
+    assert E.bounded_in("12.4%", "-12.4%") is False
+
+
+def test_typed_in_negative_constants_fail_while_negative_bounds_are_conditions():
+    import kernel.evidence as E
+
+    for code, out, words in (
+        ("print(-12.4)", "-12.4\n", "-12.4"),
+        ('print(f"{-12.4}%")', "-12.4%\n", "-12.4%"),
+        ("x = -12.4\nprint(x)", "-12.4\n", "-12.4"),
+        ("print(\n    # comment\n    -12.4\n)", "-12.4\n", "-12.4"),
+    ):
+        res = check_mark(mark(words), computed(out.strip()), [call(code, out)], "/data")
+        assert res["status"] == "failed" and "by hand" in res["reason"], (code, res)
+
+    assert "-5" in E.conditions("if delta < -5:\n    print(n)")
+
+
+def test_count_checks_accept_negative_filter_values_and_reject_signed_counts():
+    import kernel.evidence as E
+
+    cards = [{"id": "c1", "outputs": [{"out": 0, "tables": [{
+        "columns": ["name", "delta"],
+        "rows": [["a", -10], ["b", -7], ["c", -2], ["d", 4]],
+        "total": 4,
+    }]}]}]
+    problems, _ = E.check_count(
+        "2 rows with delta under -5",
+        {"ref": "card:c1@out0", "count": {"delta": {"<": -5}}},
+        cards,
+        sentence="[2 rows with delta under -5]",
+    )
+    assert problems == []
+    bad, _ = E.check_count(
+        "delta -2",
+        {"ref": "card:c1@out0", "count": {"delta": {"<": -5}}},
+        cards,
+        sentence="[delta -2]",
+    )
+    assert bad
+
+
+def test_same_number_handles_negative_approx_and_symmetric_scales():
+    import kernel.evidence as E
+
+    assert E.same_number("-250", "-248", approx=True) is True
+    assert E.same_number("-250", "248", approx=True) is False
+    assert E.same_number("8000", "8k") is True
+    assert E.same_number("8000", "8K") is True
+    assert E.same_number("8100", "8k") is False
+    assert E.same_number("1.2M", "1200K") is True
+    assert E.same_number("-8000", "-8k") is True
+    assert E.same_number("8000", "-8k") is False
+    assert E.same_number("8k", "8225") is True
