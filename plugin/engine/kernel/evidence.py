@@ -209,10 +209,15 @@ def days_shown(words: str, text: str) -> bool:
 # other than three digits after it separates two numbers, as in a CSV row (`2,1,2,113781`) or a list (`3,4`). A number
 # right after a letter, a `_` or a `.` is part of a name (sweep3, run_2) or of another number; in an output or a file's
 # line a time may follow the `T` of a date (`2026-08-30T14:29`), and a count the `x` of a multiple (`x3`).
-DIGITS = r"((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+(?:_\d+)*)(?:\.\d+)?)"
-NUM = re.compile(r"(?<![\w.])[-−]?\$?" + DIGITS + r"(?:(st|nd|rd|th)\b|([kKMB]|bn|\sthousand|\smillion|\sbillion)\b)?")
-NUM_IN_TEXT = re.compile(r"(?<![\d.])(?:(?<![A-Za-z_])|(?<=\dT)|(?<=\bx))[-−]?\$?" + DIGITS + r"(?:(st|nd|rd|th)\b|([kKMB]|bn|\sthousand|\smillion|\sbillion)\b)?")
+SIGN_PREFIX = r"(?:(?<![\w.%)\]}”’])(?<![\w.%)\]}][\"'])[-−])?"
+_SIGN_DELIM_BEFORE = re.compile(r"(?:[\w.%)\]}”’]|[\w.%)\]}][\"'])$")
+UNSIGNED_DIGITS = r"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+(?:_\d+)*)(?:\.\d+)?"
+DIGITS = r"(" + UNSIGNED_DIGITS + r")"
+SIGNED_DIGITS = r"(" + SIGN_PREFIX + r"\$?" + UNSIGNED_DIGITS + r")"
+NUM = re.compile(r"(?<![\w.])" + SIGNED_DIGITS + r"(?:(st|nd|rd|th)\b|([kKMB]|bn|\sthousand|\smillion|\sbillion)\b)?")
+NUM_IN_TEXT = re.compile(r"(?<![\d.])(?:(?<![A-Za-z_])|(?<=\dT)|(?<=\bx))" + SIGNED_DIGITS + r"(?:(st|nd|rd|th)\b|([kKMB]|bn|\sthousand|\smillion|\sbillion)\b)?")
 SCALE = {"k": 1e3, "m": 1e6, "b": 1e9}
+SCALE_PLACES = {"k": 3, "m": 6, "b": 9}
 SCALE_OF = {"k": "k", "K": "k", "M": "m", "B": "b", "bn": "b", "thousand": "k", "million": "m", "billion": "b"}
 NAME = re.compile(r"#\d+\b|\b[A-Za-z][\w]*[-_]\d+\b")
 QUOTE_CHARS = "\"“”'‘’"
@@ -387,6 +392,12 @@ def rounds_to(x: float, places: int) -> float:
     return math.floor(abs(x) * q + 0.5 + 1e-9) / q * (1 if x >= 0 else -1)
 
 
+def _split_scale(s: str) -> tuple[str, str | None]:
+    if len(s) >= 2 and s[-1].lower() in SCALE and s[-2].isdigit():
+        return s[:-1], s[-1].lower()
+    return s, None
+
+
 def same_number(v: str, w: str, approx: bool = False, exact: bool = False) -> bool:
     """`v`, a number of the marked words, and `w`, one of an output, in one form, are the same value: `w` rounded to the
     places `v` is written with is `v` (24 is 24.2, 48.4% is 48.43%, never 48.5%). A number with a scale is the value
@@ -401,21 +412,25 @@ def same_number(v: str, w: str, approx: bool = False, exact: bool = False) -> bo
             return Decimal(v) == Decimal(w)
         except InvalidOperation:
             return False
-    zeros = len(v) - len(v.rstrip("0")) if approx and v.isdigit() else 0
-    if 0 < zeros < len(v):
-        try:
-            return int(rounds_to(float(w) / 10 ** zeros, 0)) * 10 ** zeros == int(v)
-        except ValueError:
-            return False
-    scale = next((k for k in SCALE if v.endswith(k) and v[:-1][-1:].isdigit()), None)
-    digits = v[:-len(scale)] if scale else v
+    w_digits, w_scale = _split_scale(w)
+    try:
+        x = float(Decimal(w_digits) * Decimal(int(SCALE[w_scale]))) if w_scale else float(w_digits)
+    except (ValueError, InvalidOperation):
+        return False
+    v_unsigned = v.removeprefix("-")
+    zeros = len(v_unsigned) - len(v_unsigned.rstrip("0")) if approx and v_unsigned.isdigit() else 0
+    if 0 < zeros < len(v_unsigned):
+        return int(rounds_to(x / 10 ** zeros, 0)) * 10 ** zeros == int(v)
+    digits, scale = _split_scale(v)
     try:
         want = float(digits)
-        x = float(w[:-len(scale)]) * SCALE[scale] if scale and w.endswith(scale) else float(w)
     except ValueError:
         return False
     places = len(digits.split(".")[1]) if "." in digits else 0
-    if not scale and len(w.split(".")[1] if "." in w else "") <= places:
+    w_places = len(w_digits.split(".")[1]) if "." in w_digits else 0
+    if w_scale:
+        w_places = max(0, w_places - SCALE_PLACES[w_scale])
+    if not scale and w_places <= places:
         # an output as exact as the words, or less, shows them only when it is the same value (1 is 1.0)
         return x == want
     return rounds_to(x / (SCALE[scale] if scale else 1), places) == want
@@ -505,7 +520,9 @@ def bounded_find(needle: str, hay: str) -> int:
             return -1
         j = i + len(needle)
         before, after = hay[i - 1:i], hay[j:j + 2]
-        ok_b = not (needle[0].isdigit() and (before.isdigit() or (before != "" and before in ".," and i >= 2 and hay[i - 2].isdigit())))
+        starts_num = needle[0].isdigit() or (needle[0] == "$" and needle[1:2].isdigit())
+        signed_before = before in ("-", "−") and not _SIGN_DELIM_BEFORE.search(hay[:i - 1])
+        ok_b = not (starts_num and (before.isdigit() or signed_before or (before != "" and before in ".," and i >= 2 and hay[i - 2].isdigit())))
         fraction = seconds and after[:1] == "." and after[1:2].isdigit()
         ok_a = fraction or not (needle[-1].isdigit() and (after[:1].isdigit() or (after[:1] != "" and after[:1] in ".," and after[1:2].isdigit())))
         if ok_b and ok_a:
@@ -661,7 +678,7 @@ def approx_numbers(words: str) -> set[str]:
 
 def percents(words: str) -> set[str]:
     """The numbers of the words that are percents (`48.4%`, `48 percent`), each in one form."""
-    return {num_value(m.group(1)) for m in re.finditer(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:%|percent\b)", words)}
+    return {num_value(m.group(1)) for m in re.finditer(r"(?<![\w.])(" + SIGN_PREFIX + r"\d+(?:\.\d+)?)\s*(?:%|percent\b)", words)}
 
 
 def fraction(v: str) -> str:
@@ -802,16 +819,18 @@ def literals(code: str) -> list[tuple[str, str, str]]:
         call = next((x for x in reversed(stack) if x not in ("(", "[", "{")), None)
         printed = call in PRINTERS
         if t.type == tokenize.NUMBER:
-            v = num_value(t.string.replace("_", ""))
+            neg = _unary_minus(toks, i)
+            v = num_value(("-" if neg else "") + t.string.replace("_", ""))
+            prev_tok = _prev_non_trivia(toks, i - 2) if neg else prev
             ends = nxt is None or nxt.type in (tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER, tokenize.COMMENT) or (nxt.type == tokenize.OP and nxt.string == ";")
             # `n = 15` alone on its line; `hours=2` inside a call is an argument
-            assigned = prev is not None and prev.type == tokenize.OP and prev.string in ("=", "+=") and ends and not stack
+            assigned = prev_tok is not None and prev_tok.type == tokenize.OP and prev_tok.string in ("=", "+=") and ends and not stack
             # (a `[` or `:` is an index or a slice's bound inside an index; in a list or a dict it opens a value)
-            bound = prev is not None and prev.type == tokenize.OP and (prev.string in ("<", ">", "<=", ">=", "==", "!=")
-                                                                       or (prev.string in ("[", ":") and stack[-1:] == ["sub"]))
+            bound = prev_tok is not None and prev_tok.type == tokenize.OP and (prev_tok.string in ("<", ">", "<=", ">=", "==", "!=")
+                                                                               or (prev_tok.string in ("[", ":") and stack[-1:] == ["sub"]))
             # a dict's key looks a value up (`{10: "ten"}[n]`); it is not the value
             key = nxt is not None and nxt.type == tokenize.OP and nxt.string == ":" and stack[-1:] != ["sub"]
-            returned = prev is not None and prev.type == tokenize.NAME and prev.string in ("return", "yield")
+            returned = prev_tok is not None and prev_tok.type == tokenize.NAME and prev_tok.string in ("return", "yield")
             if (assigned or (printed and not bound and not key) or returned) and not operand(toks, i):
                 out.append(("number", v, ""))
         elif t.type == tokenize.STRING:
@@ -853,6 +872,33 @@ def opener_of(t: tokenize.TokenInfo, prev: Any) -> str:
     return t.string
 
 
+_UNARY_BEFORE_OP = {
+    "(", "[", "{", ",", "=", "+=", ":", ";",
+    "==", "!=", "<", "<=", ">", ">=",
+    "+", "-", "*", "/", "//", "%", "**", "@", "->", ":=",
+}
+_UNARY_BEFORE_TYPE = (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING)
+
+
+def _prev_non_trivia(toks: list[tokenize.TokenInfo], j: int) -> tokenize.TokenInfo | None:
+    while j >= 0 and toks[j].type in (tokenize.NL, tokenize.COMMENT):
+        j -= 1
+    return toks[j] if j >= 0 else None
+
+
+def _unary_minus(toks: list[tokenize.TokenInfo], i: int) -> bool:
+    """The number at toks[i] is preceded by a unary minus (`-12.4`, `x = -5`, `delta < -5`)."""
+    if i < 1 or toks[i - 1].type != tokenize.OP or toks[i - 1].string != "-":
+        return False
+    before = _prev_non_trivia(toks, i - 2)
+    return (
+        before is None
+        or (before.type == tokenize.OP and before.string in _UNARY_BEFORE_OP)
+        or (before.type == tokenize.NAME and keyword.iskeyword(before.string))
+        or before.type in _UNARY_BEFORE_TYPE
+    )
+
+
 def operand(toks: list[tokenize.TokenInfo], i: int) -> bool:
     """The number at toks[i] is an operand of arithmetic (`n // 2`, `2 * x`), not a value by itself. A minus sign right
     after an opening bracket, a comma, `=` or a keyword makes a negative number, which is a value."""
@@ -861,8 +907,12 @@ def operand(toks: list[tokenize.TokenInfo], i: int) -> bool:
         return True
     if not op(i - 1):
         return False
-    before = toks[i - 2] if i >= 2 else None
-    unary = toks[i - 1].string in ("-", "+") and (before is None or (before.type == tokenize.OP and before.string in "([{,=:") or (before.type == tokenize.NAME and keyword.iskeyword(before.string)))
+    before = _prev_non_trivia(toks, i - 2)
+    unary = toks[i - 1].string in ("-", "+") and (
+        before is None
+        or (before.type == tokenize.OP and before.string in ("(", "[", "{", ",", "=", "+=", ":"))
+        or (before.type == tokenize.NAME and keyword.iskeyword(before.string))
+    )
     return not unary
 
 
@@ -885,7 +935,11 @@ def in_range(s: str, m: re.Match) -> bool:
 def all_numbers(code: str) -> set[str]:
     """Every number token of the code, the fields of its f-strings included."""
     toks = tokens(code)
-    out = {num_value(t.string.replace("_", "")) for t in toks if t.type == tokenize.NUMBER}
+    out = {
+        num_value(("-" if _unary_minus(toks, i) else "") + t.string.replace("_", ""))
+        for i, t in enumerate(toks)
+        if t.type == tokenize.NUMBER
+    }
     for t in toks:
         fs = fstring_parts(t.string) if t.type == tokenize.STRING else None
         for expr in fs[1] if fs else []:
@@ -3198,7 +3252,7 @@ def check_count(target: str, ev: dict[str, Any], cards: list[dict[str, Any]] | N
         return next((op for rx, op in BOUND_WORDS if rx.search(before)), None) or next((op for rx, op in BOUND_AFTER_WORDS if rx.match(after)), None)
 
     def meets(v: str, span: tuple[int, int]) -> bool:
-        if w[max(0, span[0] - 1):span[0]] in ("-", "−"):
+        if v.startswith(("-", "−")) or w[max(0, span[0] - 1):span[0]] in ("-", "−"):
             return False  # a count has no sign
         op = bound_of(span)
         if op is None:
